@@ -16,13 +16,18 @@ import {
   VideoTrack,
 } from "solid-livekit-components";
 
-import { RemoteTrackPublication, Track } from "livekit-client";
+import {
+  RemoteTrackPublication,
+  RemoteVideoTrack,
+  Track,
+} from "livekit-client";
 import { cva } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import { UserContextMenu } from "@revolt/app";
 import { useUser } from "@revolt/markdown/users";
 import { useIsMicMuted, useIsSpeakingFast, useVoice } from "@revolt/rtc";
+import { monitorScreenSharePlayback } from "@revolt/rtc/screenSharePlayback";
 import { useState } from "@revolt/state";
 import { Avatar } from "@revolt/ui/components/design";
 import { fullscreenElement } from "@revolt/ui/components/floating";
@@ -120,7 +125,6 @@ export function ParticipantTile() {
   /** Whether this is the currently-focused (pinned) tile. */
   const isFocused = () => voice.isFocus(track);
 
-  let videoRef: HTMLVideoElement | undefined;
   const [videoElement, setVideoElement] = createSignal<HTMLVideoElement>();
   let tileRef: HTMLDivElement | undefined;
 
@@ -211,6 +215,9 @@ export function ParticipantTile() {
   // without re-reading `trackPublication()` -- which, by the time cleanup
   // runs on an actual unmount, may already be gone.
   let lastPublication: RemoteTrackPublication | undefined;
+  const [retryingPublication, setRetryingPublication] =
+    createSignal<RemoteTrackPublication>();
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   createEffect(() => {
     if (isSelf()) return;
@@ -219,8 +226,10 @@ export function ParticipantTile() {
       | undefined;
     if (typeof publication?.setSubscribed !== "function") return;
     lastPublication = publication;
+    const subscribed = isWatching() && retryingPublication() !== publication;
     try {
-      publication.setSubscribed(isWatching());
+      if (publication.isDesired !== subscribed)
+        publication.setSubscribed(subscribed);
     } catch {
       /* publication went away */
     }
@@ -237,8 +246,64 @@ export function ParticipantTile() {
   // "Connecting…" flash, per share, for no reason connected to watching or
   // not. This only ever runs on a genuine unmount now.
   onCleanup(() => {
+    clearTimeout(retryTimer);
     if (!isSelf() && lastPublication?.isDesired)
       lastPublication.setSubscribed(false);
+  });
+
+  const attemptedPlaybackRecovery = new WeakSet<RemoteTrackPublication>();
+  createEffect(() => {
+    if (!isScreenShare() || isSelf() || !isWatching()) return;
+    const publication = trackPublication();
+    const remote = mediaTrack();
+    const video = videoElement();
+    if (
+      !(publication instanceof RemoteTrackPublication) ||
+      !(remote instanceof RemoteVideoTrack) ||
+      !video?.getVideoPlaybackQuality
+    )
+      return;
+
+    onCleanup(
+      monitorScreenSharePlayback(
+        video,
+        () => remote.getRTCStatsReport(),
+        () =>
+          isWatching() &&
+          voice.state() === "CONNECTED" &&
+          publication.track === remote &&
+          publication.isSubscribed &&
+          publication.isEnabled &&
+          !publication.isMuted &&
+          remote.streamState === Track.StreamState.Active &&
+          video.isConnected &&
+          ((video.ownerDocument.visibilityState === "visible" &&
+            video.getClientRects().length > 0) ||
+            video.ownerDocument.pictureInPictureElement === video),
+        (failure) => {
+          if (attemptedPlaybackRecovery.has(publication)) return;
+          attemptedPlaybackRecovery.add(publication);
+          console.warn(
+            "[rtc] recovering screen share playback",
+            publication.trackSid,
+            failure,
+          );
+          if (failure === "presentation") {
+            remote.detach(video);
+            video.srcObject = null;
+            remote.attach(video);
+          } else {
+            setRetryingPublication(publication);
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(
+              () => setRetryingPublication(undefined),
+              1000,
+            );
+          }
+        },
+        () => attemptedPlaybackRecovery.delete(publication),
+      ),
+    );
   });
 
   /**
@@ -286,7 +351,8 @@ export function ParticipantTile() {
     const publication = trackPublication();
     if (!(publication instanceof RemoteTrackPublication)) return;
     if (publication.mimeType?.toLowerCase() !== "video/vp9") return;
-    if (!isWatching()) return;
+    if (!isWatching() || retryingPublication() === publication || !mediaTrack())
+      return;
     try {
       publication.setVideoFPS(isFocused() ? 0 : 15);
     } catch {
@@ -491,15 +557,11 @@ export function ParticipantTile() {
               // unsubscribes 3s after the element is hidden and then fights
               // us over it.
               manageSubscription={false}
-              ref={videoRef}
-              on:loadedmetadata={(event) => {
-                setVideoElement(event.currentTarget);
-              }}
+              ref={setVideoElement}
               on:resize={(event) => {
-                setVideoElement(event.currentTarget);
                 setVideoDims({
-                  height: videoRef?.videoHeight || 0,
-                  width: videoRef?.videoWidth || 0,
+                  height: event.currentTarget.videoHeight,
+                  width: event.currentTarget.videoWidth,
                 });
               }}
             />
